@@ -13,6 +13,7 @@ import (
 	newtDevice "github.com/fosrl/newt/device"
 	"github.com/fosrl/newt/internal/telemetry"
 	"github.com/fosrl/newt/logger"
+	"github.com/fosrl/newt/netstack2"
 	"github.com/fosrl/newt/network"
 	"github.com/fosrl/newt/proxy"
 	"github.com/fosrl/newt/util"
@@ -20,7 +21,6 @@ import (
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
 	wtun "golang.zx2c4.com/wireguard/tun"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 func (n *Newt) applyWgData(jsonData []byte) error {
@@ -72,11 +72,18 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		return
 	}
 
-	if err := n.applyWgData(jsonData); err != nil {
+	// Unmarshal into a fresh WgData rather than the persistent n.wgData. Decoding a
+	// JSON array into an existing slice merges element-by-element by position, and a
+	// JSON null is a no-op for non-pointer fields, so reusing n.wgData lets a target
+	// inherit a stale expected status code (hcStatus) from the previous connection
+	// when the health-check rows arrive in a different order on reconnect.
+	var wgData WgData
+	if err := json.Unmarshal(jsonData, &wgData); err != nil {
 		logger.Info("Error unmarshaling target data: %v", err)
 		regResult = "failure"
 		return
 	}
+	n.wgData = wgData
 
 	logger.Debug(fmtReceivedMsg, msg)
 
@@ -102,10 +109,13 @@ func (n *Newt) handleConnect(ctx context.Context, msg websocket.WSMessage) {
 		n.tnet = nil
 		n.config.NativeMainInterfaceName = mainIfName
 	} else {
-		n.tun, n.tnet, err = netstack.CreateNetTUN(
+		// newt's own netstack, without proxying, so that the main tunnel
+		// gets the same TCP settings as the client tunnels.
+		n.tun, n.tnet, err = netstack2.CreateNetTUNWithOptions(
 			[]netip.Addr{netip.MustParseAddr(n.wgData.TunnelIP)},
 			[]netip.Addr{netip.MustParseAddr(n.config.DNS)},
-			n.config.MTU)
+			n.config.MTU,
+			netstack2.NetTunOptions{EnableTCPRACK: n.config.EnableTCPRACK})
 		if err != nil {
 			logger.Error("Failed to create TUN device: %v", err)
 			regResult = "failure"
